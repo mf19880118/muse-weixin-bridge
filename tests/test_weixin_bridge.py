@@ -79,6 +79,13 @@ def load_relay(name: str, config: dict, filename: str = "fetch.py"):
             "def send_typing(uid, ticket, status=1, base_url=None):\n"
             "    CALLS.append(('send_typing', uid, ticket, status))\n"
             "    return {'ok': True}\n"
+            "def notify_start(base_url=None):\n"
+            "    CALLS.append(('notify_start', base_url))\n"
+            "    if 'notify_start_stale' in FAIL:\n"
+            "        return {'ok': False, 'stale_token': True, 'raw': {'errcode': -14, 'errmsg': 'session timeout'}}\n"
+            "    if 'notify_start' in FAIL:\n"
+            "        return {'ok': False, 'stale_token': False, 'raw': {'ret': -1, 'errmsg': 'net boom'}}\n"
+            "    return {'ok': True, 'stale_token': False, 'raw': {'ret': 0}}\n"
             "def download_cdn_media(encrypted_query_param='', aes_key=None, full_url='',\n"
             "                       cdn_base_url=None, dest_dir=None, filename=None,\n"
             "                       out_path=None, default_ext='', max_bytes=50*1024*1024,\n"
@@ -224,6 +231,67 @@ class WxConnectorTests(unittest.TestCase):
             W.urllib.request.build_opener = orig
         self.assertNotIn("hsurr:wx:topsecret", err["errmsg"])
         self.assertIn("<redacted>", err["errmsg"])
+
+    def test_ping_uses_notify_start_and_local_base_url_fallback(self):
+        W = self.load_real_wx(surrogate="hsurr:wx:pingtok")
+        tmp = tempfile.mkdtemp(prefix="wxping-")
+        with open(os.path.join(tmp, "local.json"), "w", encoding="utf-8") as fh:
+            json.dump({"base_url": "https://sh.ilinkai.weixin.qq.com"}, fh)
+        old_relay = os.environ.get("WX_RELAY_DIR")
+        old_base = os.environ.pop("WX_BASE_URL", None)
+        os.environ["WX_RELAY_DIR"] = tmp
+        seen_urls = []
+
+        class OkResp:
+            def read(self):
+                return b'{"ret":0}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        class OkOpener:
+            def open(self, req, timeout=None):
+                seen_urls.append(req.full_url)
+                return OkResp()
+
+        class TimeoutOpener:
+            def open(self, req, timeout=None):
+                raise TimeoutError("timed out")
+
+        orig_opener = W.urllib.request.build_opener
+        old_argv = sys.argv
+        try:
+            W.urllib.request.build_opener = lambda *a: OkOpener()
+            sys.argv = ["wx.py", "ping"]
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = W.main()
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["ok"])
+            self.assertFalse(out["stale_token"])
+            self.assertEqual(out["base_url"], "https://sh.ilinkai.weixin.qq.com")
+            self.assertEqual(seen_urls[0], "https://sh.ilinkai.weixin.qq.com/ilink/bot/msg/notifystart")
+
+            # Timeout on ping MUST fail (never false-positive ok: true)
+            W.urllib.request.build_opener = lambda *a: TimeoutOpener()
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = W.main()
+            self.assertEqual(rc2, 1)
+            out2 = json.loads(buf2.getvalue())
+            self.assertFalse(out2["ok"])
+            self.assertIn("timed out", out2["errmsg"])
+        finally:
+            W.urllib.request.build_opener = orig_opener
+            sys.argv = old_argv
+            if old_relay is None:
+                os.environ.pop("WX_RELAY_DIR", None)
+            else:
+                os.environ["WX_RELAY_DIR"] = old_relay
+            if old_base is not None:
+                os.environ["WX_BASE_URL"] = old_base
 
     def test_markdown_filter_and_filename_safety(self):
         W = self.load_real_wx()
@@ -498,10 +566,19 @@ class RelayEndToEndTests(unittest.TestCase):
             finally:
                 sys.argv = old
 
-        # Quiet slice refreshes heartbeat
+        # Quiet slice refreshes heartbeat and announces notify_start on --new-term
         rc, out = run_watch("--slice", "0", "--new-term")
         self.assertEqual((rc, out), (0, ["NONE"]))
-        self.assertGreater(F.load_watcher_state().get("beat_at", 0), 0)
+        ws = F.load_watcher_state()
+        self.assertGreater(ws.get("beat_at", 0), 0)
+        self.assertGreater(ws.get("notified_at", 0), 0)
+        ns_calls = [c for c in F.wx.CALLS if c[0] == "notify_start"]
+        self.assertEqual(len(ns_calls), 1)
+
+        # Follow-up slice without --new-term within 30m does NOT re-call notify_start
+        rc_mid, out_mid = run_watch("--slice", "0")
+        self.assertEqual((rc_mid, out_mid), (0, ["NONE"]))
+        self.assertEqual(len([c for c in F.wx.CALLS if c[0] == "notify_start"]), 1)
 
         # errcode=-14 triggers session pause and prints STALE_TOKEN
         F.wx.UPDATES.append({"ret": 0, "errcode": -14, "errmsg": "session timeout"})

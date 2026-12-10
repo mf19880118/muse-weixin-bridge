@@ -61,6 +61,10 @@ def main() -> int:
         if rem > 0:
             print("STALE_TOKEN paused for %ds (errcode -14; re-scan QR login)" % rem)
             return 1
+        ns = F.maybe_notify_start(force=new_term)
+        if ns.get("stale_token"):
+            print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
+            return 1
 
         deadline = time.time() + slice_secs
         while True:

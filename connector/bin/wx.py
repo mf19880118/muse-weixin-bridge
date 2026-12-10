@@ -84,13 +84,37 @@ def _get_token() -> str:
     return str(dynamic_credential_entry(CREDENTIAL)["surrogate"]).strip()
 
 
+def _local_cfg_value(key: str) -> str:
+    relay_dir = os.environ.get(
+        "WX_RELAY_DIR", os.path.expanduser("~/workspace/weixin-relay")
+    )
+    try:
+        with open(os.path.join(relay_dir, "local.json"), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get(key):
+            return str(data[key]).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _base_url(override: str = None) -> str:
-    url = (override or os.environ.get("WX_BASE_URL") or DEFAULT_BASE_URL).strip()
+    url = (
+        override
+        or os.environ.get("WX_BASE_URL")
+        or _local_cfg_value("base_url")
+        or DEFAULT_BASE_URL
+    ).strip()
     return url.rstrip("/")
 
 
 def _cdn_base_url(override: str = None) -> str:
-    url = (override or os.environ.get("WX_CDN_BASE_URL") or DEFAULT_CDN_BASE_URL).strip()
+    url = (
+        override
+        or os.environ.get("WX_CDN_BASE_URL")
+        or _local_cfg_value("cdn_base_url")
+        or DEFAULT_CDN_BASE_URL
+    ).strip()
     return url.rstrip("/")
 
 
@@ -117,7 +141,9 @@ def _build_headers(token: str) -> dict:
         "iLink-App-ClientVersion": ILINK_APP_CLIENT_VERSION,
     }
     if token:
-        headers["Authorization"] = "Bearer " + token
+        headers["Authorization"] = (
+            token if token.lower().startswith("bearer ") else ("Bearer " + token)
+        )
     route_tag = os.environ.get("WX_ROUTE_TAG", "").strip()
     if route_tag:
         headers["SKRouteTag"] = route_tag
@@ -402,13 +428,21 @@ def send_typing(ilink_user_id: str, typing_ticket: str,
 def notify_start(base_url: str = None) -> dict:
     resp = post_api("ilink/bot/msg/notifystart", {},
                     base_url=base_url, http_timeout=10.0)
-    return {"ok": is_api_ok(resp), "raw": resp}
+    return {
+        "ok": is_api_ok(resp),
+        "stale_token": is_stale_token(resp),
+        "raw": resp,
+    }
 
 
 def notify_stop(base_url: str = None) -> dict:
     resp = post_api("ilink/bot/msg/notifystop", {},
                     base_url=base_url, http_timeout=10.0)
-    return {"ok": is_api_ok(resp), "raw": resp}
+    return {
+        "ok": is_api_ok(resp),
+        "stale_token": is_stale_token(resp),
+        "raw": resp,
+    }
 
 
 def build_cdn_download_url(encrypted_query_param: str,
@@ -707,7 +741,7 @@ def main() -> int:
     parser.add_argument("--cdn-url", default=None, help="override WeChat CDN base URL")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("ping", help="verify credentials via a short getupdates call")
+    sub.add_parser("ping", help="verify credentials via notifyStart and mark bot online")
 
     p_upd = sub.add_parser("get-updates")
     p_upd.add_argument("--buf", default="")
@@ -761,17 +795,21 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "ping":
-        # Non-destructive check: short-timeout getupdates without saving cursor.
-        resp = get_updates("", timeout_ms=2000, base_url=args.base_url)
-        ok = is_api_ok(resp)
+        # Strict non-long-poll check: notifyStart verifies auth + reachability
+        # immediately (never masks timeouts as ok) and tells WeChat we are online.
+        res = notify_start(base_url=args.base_url)
+        raw = res.get("raw") if isinstance(res.get("raw"), dict) else {}
+        ok = bool(res.get("ok"))
         out = {
             "ok": ok,
-            "stale_token": is_stale_token(resp),
-            "ret": resp.get("ret", 0),
-            "errcode": resp.get("errcode", 0),
-            "errmsg": resp.get("errmsg", ""),
-            "timeout": bool(resp.get("timeout")),
+            "stale_token": bool(res.get("stale_token")),
+            "ret": raw.get("ret", 0),
+            "errcode": raw.get("errcode", 0),
+            "errmsg": raw.get("errmsg", ""),
+            "base_url": _base_url(args.base_url),
         }
+        if raw.get("http_status") is not None:
+            out["http_status"] = raw["http_status"]
         print(json.dumps(out, ensure_ascii=False))
         return 0 if ok else 1
     if args.cmd == "get-updates":

@@ -288,19 +288,50 @@ def load_watcher_state() -> dict:
     return _read_json(WATCHER_STATE)
 
 
-def beat(new_term: bool = False, now: float = None) -> dict:
+def beat(new_term: bool = False, now: float = None,
+         notified_at: int = None) -> dict:
     now = time.time() if now is None else now
-    state = load_watcher_state()
-    started = state.get("started_at")
+    prev = load_watcher_state()
+    started = prev.get("started_at")
     if (new_term or isinstance(started, bool)
             or not isinstance(started, (int, float))):
         started = now
     state = {"started_at": int(started), "beat_at": int(now)}
+    prev_notified = prev.get("notified_at")
+    if notified_at is not None:
+        state["notified_at"] = int(notified_at)
+    elif isinstance(prev_notified, (int, float)) and not isinstance(prev_notified, bool):
+        state["notified_at"] = int(prev_notified)
     try:
         _atomic_write_json(WATCHER_STATE, state)
     except Exception:
         pass
     return state
+
+
+def maybe_notify_start(force: bool = False, interval_secs: int = 1800,
+                       now: float = None) -> dict:
+    """Announce online status to WeChat (ilink/bot/msg/notifystart) on startup/periodically."""
+    now = time.time() if now is None else now
+    prev = load_watcher_state()
+    last = prev.get("notified_at")
+    if (not force and isinstance(last, (int, float))
+            and not isinstance(last, bool) and (now - last) < interval_secs):
+        return {"ok": True, "skipped": True}
+    try:
+        res = wx.notify_start(base_url=BASE_URL)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+    raw = res.get("raw") if isinstance(res, dict) and isinstance(res.get("raw"), dict) else {}
+    stale = bool((isinstance(res, dict) and res.get("stale_token"))
+                 or wx.is_stale_token(raw))
+    if stale:
+        pause_session("stale_token (-14)", now=now)
+        return {"ok": False, "stale_token": True, "raw": raw}
+    if isinstance(res, dict) and res.get("ok"):
+        beat(now=now, notified_at=int(now))
+        return {"ok": True, "raw": raw}
+    return {"ok": False, "raw": raw}
 
 
 def queue_records(limit: int = 5000) -> list:
@@ -999,6 +1030,10 @@ def main() -> int:
     rem = session_pause_remaining()
     if rem > 0:
         print("STALE_TOKEN paused for %ds (errcode -14; re-scan QR login)" % rem)
+        return 1
+    ns = maybe_notify_start(force=False)
+    if ns.get("stale_token"):
+        print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
         return 1
     st = load_state()
     # Short timeout for single-shot catch-up fetch.
