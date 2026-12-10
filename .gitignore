@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+state.json
+queue.jsonl
+handled.txt
+local.json
+watcher-state.json
+watch.lock
+claims.json
+context_tokens.json
+typing_tickets.json
+session_guard.json
+*.log
+media/
+.env
+*token*.json
