@@ -1,8 +1,8 @@
 # 微信 ClawBot · 消息值守定时任务指令模板
 
-把下面模板用作 Muse 定时任务（每 10 分钟）的指令正文，替换 `{{ASSISTANT_NAME}}` 和 `{{OWNER_NAME}}` 后使用。
+把下面模板用作 Muse 定时任务（**每 5 分钟**）的指令正文，替换 `{{ASSISTANT_NAME}}` 和 `{{OWNER_NAME}}` 后使用。
 
-值守机制（监督者＋约 60 分钟接力 watcher）沿用 Telegram 端成熟方案，数据与锁完全独立存放在 `~/workspace/weixin-relay/`，与 Telegram 值守互不干扰。
+值守采用「**独立后台长轮询 `poller.py` + 监督者/接力 `watch.py`**」解耦架构：数据与锁完全独立存放在 `~/workspace/weixin-relay/`，与 Telegram 值守互不干扰；回复消息、生图、读记忆、切分片期间后台 `poller.py` 持续保持微信 `getupdates` 在线，避免微信端弹出「暂时无法连接 OpenClaw」。
 
 ---
 
@@ -18,34 +18,39 @@
 
 ## 每次运行的决策流程
 
-1. 读心跳文件 `~/workspace/weixin-relay/watcher-state.json`（一行 JSON：`{"started_at": 本任开始的 epoch 秒, "beat_at": 当前 epoch 秒}`，文件不存在视为无 watcher 在岗），并取当前时间：
-   - 心跳新鲜（`beat_at` 距今 < 180 秒）且本任年龄（`now - started_at`）< 50 分钟：在岗且年轻 → 本轮直接结束，什么都不做、不发消息、不记日志。
-   - 心跳新鲜但年龄 ≥ 50 分钟：该换班了 → 走第 2 条接管流程。
-   - 心跳过期（≥ 180 秒）或无文件：watcher 已死或从未启动 → 走第 3 条恢复流程。
-2. 接管流程：运行带等待的切片 `python3 ~/workspace/weixin-relay/watch.py --slice 600 --wait-lock 1800 --new-term`。它会排队等锁：上一任在切片间隙或到任结束时放锁，本片拿到锁即完成交接，`--new-term` 会让脚本把本任开始时间记成现在。此时你就是新 watcher，按第 4 条跑满约 60 分钟。若等待约 30 分钟后仍返回 LOCKED（异常），在 `~/workspace/weixin-relay/errors.log` 记一行带时间的记录后结束本轮，不发消息。
-3. 恢复流程：先跑一次 `python3 ~/workspace/weixin-relay/fetch.py` 补漏，有 RELEVANT 就先按第 4 条处理掉，然后成为 watcher：第一片用 `python3 ~/workspace/weixin-relay/watch.py --slice 600 --new-term`；若返回 LOCKED，改用 `--wait-lock 300 --new-term` 等它释放，再按第 4 条跑满约 60 分钟。
-4. 值守循环（watcher 任内，反复执行到本任满约 60 分钟）：
-   - 心跳由 `watch.py` 每次轮询自动刷新，你不要手写 `watcher-state.json`，片与片之间直接跑下一片（不带 `--new-term`）。
-   - NONE：继续下一片。
-   - RELEVANT：输出里每一行是一条派给你的消息（JSON，带 `key`）。行里的 `text` 是消息全文；若带附件会有 `media`（引用了旧消息时还会有 `reply_to_text` / `reply_to_media`），已自动下载并解密的附件带 `local_path`；`context` 是同一私聊此前的双向对话记录（含纯文字、纯附件及你自己通过 `inbox.py` 发出的回复，带 `"self": true`；默认最多 40 条、单条 1000 字、总计 32K 字符，同批多条做增量去重）。确实需要翻更早记录时，跑 `python3 ~/workspace/weixin-relay/inbox.py history`（默认可查 80 条 / 64K 字符）。本任第一次收到派单，先按「身份与记忆」把文件读进来。逐条处理并用 `inbox.py` 结案后再继续循环。带 `"redelivered": true` 的是之前拉到却一直没回的消息，照常处理。
-   - LOCKED：说明接管者已抢到切片、本任已被接替——体面退场：直接结束本轮，不做收尾 fetch，不发消息、不记日志。
-   - STALE_TOKEN：说明微信 ClawBot 登录凭据已过期或被重新扫码顶掉（`errcode = -14`）。脚本会自动暂停 1 小时防空转；本轮立刻结束，并向 Muse 对话里的主人简短汇报「微信 ClawBot token 已过期，请重新扫码更新凭据」。
-   - ERROR：把一行带时间的错误追加到 `~/workspace/weixin-relay/errors.log`，然后继续循环。只有当 `errors.log` 里上一条已报告过的错误距今超过 1 小时、且本任内错误仍在持续发生时，才在本轮结束时向主人简短报告一次故障。
-   - 到任期上限：最后跑一次 `fetch.py` 收尾补拉，处理掉 RELEVANT 后结束本轮。
-5. 若本轮中途被中断（部署、超时），不做任何补救动作：未结案消息约 10 分钟后会自动重派给新班次。
+1. 先运行确定性巡检命令（脚本会用真实 `flock(watch.lock)` 探活，并顺手保活后台 `poller.py`；**不要自己手算 `watcher-state.json` 时间戳**）：
+   `python3 ~/workspace/weixin-relay/watch.py --check`
+   按第一行输出决定动作：
+   - `SKIP ...`：watcher 在岗且年轻（后台 `poller.py` 也已巡检保活）→ 本轮直接结束，什么都不做、不发消息、不记日志。
+   - `HANDOVER ...`：现任已满约 35 分钟、该接班了 → 走第 2 条接管流程。
+   - `TAKEOVER ...`：watcher 未运行或已异常退出 → 走第 3 条恢复流程。
+   - `STALE_TOKEN ...`：微信 ClawBot token 已过期或被重新扫码顶掉（`errcode = -14`）→ 立刻结束本轮，并向 Muse 对话里的主人简短汇报「微信 ClawBot token 已过期，请重新扫码更新凭据」。
+2. 接管流程：运行带等待的切片 `python3 ~/workspace/weixin-relay/watch.py --slice 600 --wait-lock 1800 --new-term`。它会排队等锁：上一任在切片间隙或到任结束时放锁，本片 0.5 秒内抢锁完成交接，`--new-term` 会重置本任开始时间并用新班次环境无缝交接后台 `poller.py`。此时你就是新 watcher，按第 4 条跑满约 50 分钟。若等待约 30 分钟后仍返回 `LOCKED`（异常），在 `~/workspace/weixin-relay/errors.log` 记一行带时间的记录后结束本轮，不发消息。
+3. 恢复流程：先跑一次 `python3 ~/workspace/weixin-relay/fetch.py` 补漏（不会与运行中的 `poller.py` 冲突，且会自动拉起后台 `poller.py`），有 `RELEVANT` 就先按第 4 条处理掉，然后成为 watcher：第一片用 `python3 ~/workspace/weixin-relay/watch.py --slice 600 --new-term`；若返回 `LOCKED`，改用 `--wait-lock 300 --new-term` 等它释放，再按第 4 条跑满约 50 分钟。
+4. 值守循环（watcher 任内，反复执行到本任满约 50 分钟；第 35 分钟起下一任会进来排队贴身交接）：
+   - 心跳与后台 `poller.py` 均由 `watch.py` 自动维护，你不要手写 `watcher-state.json`，片与片之间直接跑下一片（不带 `--new-term`）。
+   - `NONE`：继续下一片。
+   - `RELEVANT`：输出里每一行是一条派给你的消息（JSON，带 `key`）。行里的 `text` 是消息全文；若带附件会有 `media`（引用了旧消息时还会有 `reply_to_text` / `reply_to_media`），已自动下载并解密的附件带 `local_path`；`context` 是同一私聊此前的双向对话记录（含纯文字、纯附件及你自己通过 `inbox.py` 发出的回复，带 `"self": true`；默认最多 40 条、单条 1000 字、总计 32K 字符，同批多条做增量去重）。确实需要翻更早记录时，跑 `python3 ~/workspace/weixin-relay/inbox.py history`（默认可查 80 条 / 64K 字符）。本任第一次收到派单，先按「身份与记忆」把文件读进来。逐条处理并用 `inbox.py` 结案后再继续循环（你处理期间后台 `poller.py` 仍在持续轮询，微信不断线）。带 `"redelivered": true` 的是之前拉到却一直没回的消息，照常处理。
+   - `LOCKED`：说明接管者已抢到切片、本任已被接替——体面退场：直接结束本轮，不做收尾 `fetch.py`，不发消息、不记日志。
+   - `STALE_TOKEN`：说明微信 ClawBot 登录凭据已过期或被重新扫码顶掉（`errcode = -14`）。脚本会自动暂停 1 小时防空转；本轮立刻结束，并向 Muse 对话里的主人简短汇报「微信 ClawBot token 已过期，请重新扫码更新凭据」。
+   - `ERROR`：把一行带时间的错误追加到 `~/workspace/weixin-relay/errors.log`，然后继续循环。只有当 `errors.log` 里上一条已报告过的错误距今超过 1 小时、且本任内错误仍在持续发生时，才在本轮结束时向主人简短报告一次故障。
+   - 到任期上限（满约 50 分钟且未被接替）：最后跑一次 `fetch.py` 收尾补拉，处理掉 `RELEVANT` 后结束本轮。
+5. 若本轮中途被中断（部署、超时），不做任何补救动作：后台 `poller.py` 会继续收消息，5 分钟巡检会立刻用 `flock` 发现锁丢失并恢复，未结案消息约 10 分钟后也会自动重派给新班次。
 
 ## 两班交界规矩（防丢防重）
 
-- 只有持锁切片能调长轮询 `getupdates`；交接靠 `--wait-lock` 排队。
+- `poller.lock` 保证全机同一时刻**只有一个进程**调用微信 `getupdates`（`poller.py` 在跑时 `fetch.py` 只读本地队列不抢接口）。
+- `watch.lock` 保证同一时刻只有一个 watcher 班次在派单；交接靠 `--wait-lock` 排队。
 - 同步游标 `get_updates_buf` 只在消息写入 `queue.jsonl` 后才推进。
 - 绝不手写 `handled.txt`；凡是 {{OWNER_NAME}} 发来的消息都必须回复结案（脚本会拒绝 `skip`）。
+- 如果在 Muse 主对话里需要临时排查断联，运行 `python3 ~/workspace/weixin-relay/poller.py status` 看后台长轮询状态，运行 `python3 ~/workspace/weixin-relay/poller.py ensure` 可立即恢复微信在线，无需干等下一轮定时任务。
 
 ## 收件、回得快与 24 小时回复窗口
 
 - **24 小时规则**：微信 ClawBot 只接收主人发消息后 24 小时内的回复，且依赖 `context_token`。`inbox.py` 会自动附带对应消息的 `context_token`，你无需手动拼装。
 - **回复并结案**：`python3 ~/workspace/weixin-relay/inbox.py reply --key <key> --text "..."`（长文本用 `--text-file <文件>`）。微信端会自动过滤不兼容的 Markdown 语法并按需分段发送，发送成功后才结案。
-- **回复并立刻接下一片值守**：写成同一条命令减少空窗期：`python3 ~/workspace/weixin-relay/inbox.py reply --key <key> --text "..." && python3 ~/workspace/weixin-relay/watch.py --slice 600`。
-- **耗时任务先发预告回执**：需要几分钟以上（如解析大报价表、抽视频帧、跑远程任务）时，先发 `python3 ~/workspace/weixin-relay/inbox.py reply --key <key> --text "收到，开始处理" --interim`（不结案，1 小时内不重派），做完再正式回复结案。
+- **回复并立刻接下一片值守**：写成同一条命令减少派单空窗：`python3 ~/workspace/weixin-relay/inbox.py reply --key <key> --text "..." && python3 ~/workspace/weixin-relay/watch.py --slice 600`。
+- **耗时任务先发预告回执**：需要几分钟以上（如解析大报价表、生图、抽视频帧、跑远程任务）时，先发 `python3 ~/workspace/weixin-relay/inbox.py reply --key <key> --text "收到，开始处理" --interim`（不结案，1 小时内不重派），做完再正式回复结案。
 - **发图片 / 文件 / 视频给主人**：
   - `python3 ~/workspace/weixin-relay/inbox.py send-media --key <key> --file <本地路径> [--kind auto|image|file|video] [--caption "说明"] [--close]`
   - 如果发完附件就算答复完毕，直接加 `--close` 自动结案并记入历史；若还要继续补文字，则不加 `--close`，发完文字再由 `inbox.py reply` 结案。

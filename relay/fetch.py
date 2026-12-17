@@ -20,12 +20,16 @@ Features:
   configurable in local.json) including own replies and same-batch
   delta deduplication.
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+import uuid
 
 CONNECTOR_BIN = os.environ.get(
     "WX_CONNECTOR_BIN",
@@ -40,10 +44,17 @@ BASE = os.environ.get(
     "WX_RELAY_DIR", os.path.expanduser("~/workspace/weixin-relay"))
 STATE = os.path.join(BASE, "state.json")
 QUEUE = os.path.join(BASE, "queue.jsonl")
+QUEUE_LOCK = os.path.join(BASE, "queue.lock")
 DROPPED = os.path.join(BASE, "dropped.log")
 HANDLED = os.path.join(BASE, "handled.txt")
+HANDLED_LOCK = os.path.join(BASE, "handled.lock")
 CLAIMS = os.path.join(BASE, "claims.json")
+CLAIMS_LOCK = os.path.join(BASE, "claims.lock")
 WATCHER_STATE = os.path.join(BASE, "watcher-state.json")
+WATCH_LOCK = os.path.join(BASE, "watch.lock")
+POLLER_LOCK = os.path.join(BASE, "poller.lock")
+POLLER_STATE = os.path.join(BASE, "poller-state.json")
+POLLER_LOG = os.path.join(BASE, "poller.log")
 CONTEXT_TOKENS = os.path.join(BASE, "context_tokens.json")
 TYPING_TICKETS = os.path.join(BASE, "typing_tickets.json")
 SESSION_GUARD = os.path.join(BASE, "session_guard.json")
@@ -108,6 +119,11 @@ MEDIA_MAX_BYTES = _cfg_int("media_max_bytes", 50 * 1024 * 1024)
 MEDIA_RETAIN_DAYS = _cfg_int("media_retain_days", 14)
 TYPING_TICKET_TTL = _cfg_int("typing_ticket_ttl_secs", 20 * 3600)
 SESSION_PAUSE_SECS = _cfg_int("stale_token_pause_secs", 3600)
+HANDOVER_SECS = _cfg_int("handover_secs", 35 * 60)
+BETWEEN_SLICES_GRACE_SECS = _cfg_int("between_slices_grace_secs", 45)
+DISPATCH_GRACE_SECS = _cfg_int("dispatch_grace_secs", 180)
+POLLER_STALE_SECS = _cfg_int("poller_stale_secs", 90)
+POLLER_MAX_SECS = _cfg_int("poller_max_secs", 7200)
 REPLY_WINDOW_SECS = 24 * 3600
 
 _LAST_MEDIA_PRUNE = 0.0
@@ -120,9 +136,64 @@ _MEDIA_DEFAULT_EXT = {
 }
 
 
+@contextlib.contextmanager
+def _file_lock(lock_path: str):
+    """Short exclusive advisory lock protecting concurrent multi-process file writes."""
+    os.makedirs(os.path.dirname(lock_path) or BASE, exist_ok=True)
+    fh = open(lock_path, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield fh
+    finally:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        fh.close()
+
+
+def is_lock_held(lock_path: str) -> bool:
+    """Return True iff another process currently holds an exclusive flock on lock_path."""
+    if not os.path.exists(lock_path):
+        return False
+    fh = None
+    try:
+        fh = open(lock_path, "a+")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
+def _read_lock_pid(lock_path: str) -> int:
+    try:
+        with open(lock_path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        return int(raw) if raw else 0
+    except Exception:
+        return 0
+
+
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def _atomic_write_json(path: str, data: dict) -> None:
     os.makedirs(os.path.dirname(path) or BASE, exist_ok=True)
-    tmp = path + ".tmp." + str(os.getpid())
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:6])
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False)
     os.replace(tmp, path)
@@ -255,11 +326,14 @@ def load_handled() -> set:
 
 
 def mark_handled(key: str) -> None:
-    if key in load_handled():
+    if not key:
         return
-    os.makedirs(BASE, exist_ok=True)
-    with open(HANDLED, "a", encoding="utf-8") as fh:
-        fh.write(key + "\n")
+    with _file_lock(HANDLED_LOCK):
+        if key in load_handled():
+            return
+        os.makedirs(BASE, exist_ok=True)
+        with open(HANDLED, "a", encoding="utf-8") as fh:
+            fh.write(key + "\n")
 
 
 def load_claims() -> dict:
@@ -272,14 +346,15 @@ def claim(keys, ttl: int = None, now: float = None) -> None:
         return
     now = time.time() if now is None else now
     ttl = CLAIM_TTL if ttl is None else ttl
-    claims = {
-        k: v for k, v in load_claims().items()
-        if isinstance(v, (int, float)) and v > now - 86400
-    }
-    for key in keys:
-        claims[key] = now + ttl
     try:
-        _atomic_write_json(CLAIMS, claims)
+        with _file_lock(CLAIMS_LOCK):
+            claims = {
+                k: v for k, v in load_claims().items()
+                if isinstance(v, (int, float)) and v > now - 86400
+            }
+            for key in keys:
+                claims[key] = now + ttl
+            _atomic_write_json(CLAIMS, claims)
     except Exception:
         pass
 
@@ -289,14 +364,31 @@ def load_watcher_state() -> dict:
 
 
 def beat(new_term: bool = False, now: float = None,
-         notified_at: int = None) -> dict:
+         notified_at: int = None, status: str = None,
+         pid: int = None) -> dict:
     now = time.time() if now is None else now
     prev = load_watcher_state()
     started = prev.get("started_at")
+    term_id = prev.get("term_id")
     if (new_term or isinstance(started, bool)
             or not isinstance(started, (int, float))):
         started = now
-    state = {"started_at": int(started), "beat_at": int(now)}
+        term_id = "%d-%s" % (int(now), uuid.uuid4().hex[:8])
+    elif not isinstance(term_id, str) or not term_id:
+        term_id = "%d-%s" % (int(started), uuid.uuid4().hex[:8])
+    state = {
+        "started_at": int(started),
+        "beat_at": int(now),
+        "term_id": term_id,
+    }
+    if status is not None:
+        state["status"] = str(status)
+    elif isinstance(prev.get("status"), str) and prev.get("status"):
+        state["status"] = prev["status"]
+    if pid is not None:
+        state["pid"] = int(pid)
+    elif isinstance(prev.get("pid"), int) and not isinstance(prev.get("pid"), bool):
+        state["pid"] = prev["pid"]
     prev_notified = prev.get("notified_at")
     if notified_at is not None:
         state["notified_at"] = int(notified_at)
@@ -309,14 +401,33 @@ def beat(new_term: bool = False, now: float = None,
     return state
 
 
+def load_poller_state() -> dict:
+    return _read_json(POLLER_STATE)
+
+
+def save_poller_state(data: dict) -> dict:
+    try:
+        _atomic_write_json(POLLER_STATE, data)
+    except Exception:
+        pass
+    return data
+
+
+def _last_notified_at() -> float:
+    best = 0.0
+    for st in (load_watcher_state(), load_poller_state()):
+        val = st.get("notified_at")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > best:
+            best = float(val)
+    return best
+
+
 def maybe_notify_start(force: bool = False, interval_secs: int = 1800,
-                       now: float = None) -> dict:
+                       now: float = None, update_watcher: bool = True) -> dict:
     """Announce online status to WeChat (ilink/bot/msg/notifystart) on startup/periodically."""
     now = time.time() if now is None else now
-    prev = load_watcher_state()
-    last = prev.get("notified_at")
-    if (not force and isinstance(last, (int, float))
-            and not isinstance(last, bool) and (now - last) < interval_secs):
+    last = _last_notified_at()
+    if not force and last > 0 and (now - last) < interval_secs:
         return {"ok": True, "skipped": True}
     try:
         res = wx.notify_start(base_url=BASE_URL)
@@ -329,9 +440,196 @@ def maybe_notify_start(force: bool = False, interval_secs: int = 1800,
         pause_session("stale_token (-14)", now=now)
         return {"ok": False, "stale_token": True, "raw": raw}
     if isinstance(res, dict) and res.get("ok"):
-        beat(now=now, notified_at=int(now))
-        return {"ok": True, "raw": raw}
+        if update_watcher:
+            beat(now=now, notified_at=int(now))
+        return {"ok": True, "notified_at": int(now), "raw": raw}
     return {"ok": False, "raw": raw}
+
+
+def poller_script_path() -> str:
+    override = os.environ.get("WX_POLLER_SCRIPT", "").strip()
+    if override:
+        return override
+    return os.path.join(BASE, "poller.py")
+
+
+def poller_is_healthy(now: float = None, term_id: str = None,
+                      require_term: bool = False) -> tuple:
+    """Check whether a detached poller.py currently holds poller.lock and is healthy.
+
+    Returns (healthy: bool, reason: str, state: dict).
+    """
+    now = time.time() if now is None else now
+    st = load_poller_state()
+    if not is_lock_held(POLLER_LOCK):
+        return False, "not_running", st
+    if st.get("stale_token"):
+        return False, "stale_token", st
+    if require_term and term_id and st.get("term_id") != term_id:
+        return False, "old_term", st
+    try:
+        consec = int(st.get("consecutive_errors") or 0)
+    except (TypeError, ValueError):
+        consec = 0
+    if consec >= 3:
+        return False, "consecutive_errors=%d" % consec, st
+    started = st.get("started_at") or 0
+    poll_ok = st.get("poll_ok_at") or 0
+    beat_at = st.get("beat_at") or 0
+    if not isinstance(started, (int, float)) or isinstance(started, bool):
+        started = 0
+    if not isinstance(poll_ok, (int, float)) or isinstance(poll_ok, bool):
+        poll_ok = 0
+    if not isinstance(beat_at, (int, float)) or isinstance(beat_at, bool):
+        beat_at = 0
+    stale_limit = max(60, POLLER_STALE_SECS)
+    if poll_ok > 0:
+        if (now - poll_ok) > stale_limit:
+            return False, "poll_stale=%ds" % int(now - poll_ok), st
+    else:
+        # Newly started poller is allowed one full long-poll window before first ok.
+        if started > 0 and (now - started) > stale_limit:
+            return False, "never_ok=%ds" % int(now - started), st
+        if beat_at > 0 and (now - beat_at) > stale_limit:
+            return False, "beat_stale=%ds" % int(now - beat_at), st
+    return True, "alive", st
+
+
+def stop_poller(timeout_secs: float = 5.0, force_kill: bool = True) -> bool:
+    """Ask any running poller.py to exit cleanly so poller.lock is released."""
+    if not is_lock_held(POLLER_LOCK):
+        return True
+    st = load_poller_state()
+    candidates = []
+    for pid in (_read_lock_pid(POLLER_LOCK), st.get("pid")):
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
+            if pid not in candidates:
+                candidates.append(pid)
+    for pid in candidates:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + max(0.2, timeout_secs)
+    while time.time() < deadline:
+        if not is_lock_held(POLLER_LOCK):
+            return True
+        time.sleep(0.05)
+    if not force_kill:
+        return not is_lock_held(POLLER_LOCK)
+    # Escalate only if an unhealthy poller is completely wedged.
+    for pid in candidates:
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    kill_deadline = time.time() + 0.5
+    while time.time() < kill_deadline:
+        if not is_lock_held(POLLER_LOCK):
+            return True
+        time.sleep(0.05)
+    return not is_lock_held(POLLER_LOCK)
+
+
+def spawn_poller(wait_lock: int = 10, max_secs: int = None,
+                 term_id: str = None, notify_start: bool = False):
+    """Launch detached poller.py in the background, inheriting current env."""
+    script = poller_script_path()
+    if not os.path.isfile(script):
+        return None
+    max_secs = POLLER_MAX_SECS if max_secs is None else max_secs
+    cmd = [
+        sys.executable, script, "run",
+        "--wait-lock", str(int(wait_lock)),
+        "--max-secs", str(int(max_secs)),
+    ]
+    if term_id:
+        cmd += ["--term-id", str(term_id)]
+    if notify_start:
+        cmd += ["--notify-start"]
+    env = os.environ.copy()
+    env["WX_RELAY_DIR"] = BASE
+    env["WX_CONNECTOR_BIN"] = CONNECTOR_BIN
+    os.makedirs(BASE, exist_ok=True)
+    return subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        env=env,
+    )
+
+
+def ensure_poller(handover: bool = False, term_id: str = None,
+                  startup_wait: float = 2.0) -> dict:
+    """Ensure exactly one healthy background poller.py is holding poller.lock."""
+    rem = session_pause_remaining()
+    if rem > 0:
+        return {"ok": False, "stale_token": True, "pause_remaining": rem}
+    if os.environ.get("WX_POLLER_MODE", "").strip().lower() == "inline":
+        return {"ok": False, "disabled": True, "reason": "inline_mode"}
+    healthy, reason, st = poller_is_healthy(
+        term_id=term_id, require_term=bool(handover and term_id)
+    )
+    if healthy:
+        return {"ok": True, "action": "alive", "pid": st.get("pid"), "state": st}
+    if reason == "stale_token":
+        return {"ok": False, "stale_token": True, "state": st}
+
+    action = "started"
+    wait_lock = 10
+    if is_lock_held(POLLER_LOCK):
+        if reason == "old_term":
+            action = "handover"
+            # Graceful handover: never SIGKILL a healthy poller mid-download;
+            # let the new poller queue on poller.lock if the old one is mid-ingest.
+            stop_poller(timeout_secs=2.0, force_kill=False)
+            wait_lock = 30
+        else:
+            action = "restarted"
+            stop_poller(timeout_secs=5.0, force_kill=True)
+
+    proc = None
+    try:
+        proc = spawn_poller(
+            wait_lock=wait_lock,
+            term_id=term_id,
+            notify_start=(action in ("started", "handover")),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": "spawn failed: %s" % str(exc)[:180]}
+    if proc is None:
+        return {"ok": False, "error": "poller.py not found"}
+
+    deadline = time.time() + max(0.3, startup_wait)
+    while time.time() < deadline:
+        if session_pause_remaining() > 0:
+            return {"ok": False, "stale_token": True}
+        st_now = load_poller_state()
+        if st_now.get("stale_token"):
+            return {"ok": False, "stale_token": True, "state": st_now}
+        if is_lock_held(POLLER_LOCK):
+            pid_now = _read_lock_pid(POLLER_LOCK) or st_now.get("pid") or proc.pid
+            if pid_now == proc.pid or not handover:
+                return {"ok": True, "action": action, "pid": pid_now, "state": st_now}
+        if proc.poll() is not None:
+            st_now = load_poller_state()
+            if st_now.get("stale_token") or session_pause_remaining() > 0:
+                return {"ok": False, "stale_token": True, "state": st_now}
+            return {
+                "ok": False,
+                "error": st_now.get("last_error") or ("poller exited rc=%s" % proc.returncode),
+                "state": st_now,
+            }
+        time.sleep(0.05)
+
+    if is_lock_held(POLLER_LOCK):
+        st_now = load_poller_state()
+        return {"ok": True, "action": action, "pid": st_now.get("pid") or proc.pid, "state": st_now}
+    return {"ok": False, "error": "poller failed to acquire poller.lock in time"}
 
 
 def queue_records(limit: int = 5000) -> list:
@@ -807,6 +1105,14 @@ def _public_media_view(item: dict) -> dict:
     return out
 
 
+def _append_queue_line(entry: dict) -> None:
+    os.makedirs(BASE, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with _file_lock(QUEUE_LOCK):
+        with open(QUEUE, "a", encoding="utf-8") as qf:
+            qf.write(line)
+
+
 def record_bot_reply(user_id: str, reply_to_message_id: str, text: str,
                      sent_ids: list = None, interim: bool = False) -> None:
     """Record this bot's own outgoing reply into queue.jsonl for 32K context."""
@@ -834,9 +1140,7 @@ def record_bot_reply(user_id: str, reply_to_message_id: str, text: str,
         "wake": False,
     }
     try:
-        os.makedirs(BASE, exist_ok=True)
-        with open(QUEUE, "a", encoding="utf-8") as qf:
-            qf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _append_queue_line(entry)
     except Exception:
         pass
 
@@ -977,7 +1281,22 @@ def format_batch(records: list, redelivered: bool = False) -> list:
     return lines
 
 
-# --- Ingestion pipeline (shared by fetch.py & watch.py) ----------------
+def classify_due(records: list, claims: dict = None) -> tuple:
+    """Split due_pending() records into (fresh, redelivered) based on prior claims."""
+    if claims is None:
+        claims = load_claims()
+    fresh = []
+    redelivered = []
+    for rec in records:
+        key = record_key(rec)
+        if key and key in claims:
+            redelivered.append(rec)
+        else:
+            fresh.append(rec)
+    return fresh, redelivered
+
+
+# --- Ingestion pipeline (shared by fetch.py, poller.py & watch.py) -----
 
 def ingest_response(resp: dict, current_buf: str,
                     current_timeout_ms: int = 35000) -> list:
@@ -988,34 +1307,33 @@ def ingest_response(resp: dict, current_buf: str,
     relevant = []
 
     if msgs:
-        with open(QUEUE, "a", encoding="utf-8") as qf:
-            for raw_msg in msgs:
-                if not isinstance(raw_msg, dict):
-                    continue
-                record = compact(raw_msg)
-                if is_dropped(record):
-                    if record.get("message_type") == wx.MSG_TYPE_USER:
-                        try:
-                            with open(DROPPED, "a", encoding="utf-8") as df:
-                                df.write(json.dumps(record, ensure_ascii=False) + "\n")
-                        except Exception:
-                            pass
-                    continue
-                key = record_key(record)
-                if not key or key in already_seen:
-                    continue
-                already_seen.add(key)
+        for raw_msg in msgs:
+            if not isinstance(raw_msg, dict):
+                continue
+            record = compact(raw_msg)
+            if is_dropped(record):
+                if record.get("message_type") == wx.MSG_TYPE_USER:
+                    try:
+                        with open(DROPPED, "a", encoding="utf-8") as df:
+                            df.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
+                continue
+            key = record_key(record)
+            if not key or key in already_seen:
+                continue
+            already_seen.add(key)
 
-                if record.get("context_token"):
-                    save_context_token(record["from_user_id"], record["context_token"])
+            if record.get("context_token"):
+                save_context_token(record["from_user_id"], record["context_token"])
 
-                record["wake"] = True
-                record["pulled_at"] = int(time.time())
-                signal_typing(record)
-                signal_watchdog(record)
-                download_record_media(record)
-                qf.write(json.dumps(record, ensure_ascii=False) + "\n")
-                relevant.append(record)
+            record["wake"] = True
+            record["pulled_at"] = int(time.time())
+            signal_typing(record)
+            signal_watchdog(record)
+            download_record_media(record)
+            _append_queue_line(record)
+            relevant.append(record)
 
     new_buf = resp.get("get_updates_buf")
     next_buf = new_buf if (isinstance(new_buf, str) and new_buf != "") else current_buf
@@ -1025,39 +1343,90 @@ def ingest_response(resp: dict, current_buf: str,
     return relevant
 
 
+def _emit_relevant(fresh: list, redelivered: list) -> int:
+    total = len(fresh) + len(redelivered)
+    if total == 0:
+        print("NONE")
+        return 0
+    print("RELEVANT %d" % total)
+    for line in format_batch(fresh):
+        print(line)
+    for line in format_batch(redelivered, redelivered=True):
+        print(line)
+    return 0
+
+
 def main() -> int:
     os.makedirs(BASE, exist_ok=True)
     rem = session_pause_remaining()
     if rem > 0:
         print("STALE_TOKEN paused for %ds (errcode -14; re-scan QR login)" % rem)
         return 1
-    ns = maybe_notify_start(force=False)
-    if ns.get("stale_token"):
+
+    # Never race getupdates against an active healthy background poller.
+    healthy, reason, _ = poller_is_healthy()
+    if healthy:
+        claims = load_claims()
+        due = due_pending()
+        fresh, redelivered = classify_due(due, claims=claims)
+        claim([record_key(r) for r in due])
+        return _emit_relevant(fresh, redelivered)
+    if reason == "stale_token":
         print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
         return 1
-    st = load_state()
-    # Short timeout for single-shot catch-up fetch.
-    resp = wx.get_updates(st["get_updates_buf"], timeout_ms=5000, base_url=BASE_URL)
-    if wx.is_stale_token(resp):
-        pause_session("stale_token (-14)")
-        print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
-        return 1
-    if not wx.is_api_ok(resp):
-        print("ERROR " + str(resp.get("errmsg") or resp)[:200])
-        return 1
-    relevant = ingest_response(resp, st["get_updates_buf"], st["longpolling_timeout_ms"])
+
+    if is_lock_held(POLLER_LOCK):
+        stop_poller(timeout_secs=2.0)
+
+    # Try exclusive poller.lock for a single short catch-up poll.
+    lock_fh = open(POLLER_LOCK, "a+")
+    locked = False
+    try:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+
+        if not locked:
+            claims = load_claims()
+            due = due_pending()
+            fresh, redelivered = classify_due(due, claims=claims)
+            claim([record_key(r) for r in due])
+            return _emit_relevant(fresh, redelivered)
+
+        ns = maybe_notify_start(force=False)
+        if ns.get("stale_token"):
+            print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
+            return 1
+        st = load_state()
+        resp = wx.get_updates(st["get_updates_buf"], timeout_ms=5000, base_url=BASE_URL)
+        if wx.is_stale_token(resp):
+            pause_session("stale_token (-14)")
+            print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
+            return 1
+        if not wx.is_api_ok(resp):
+            print("ERROR " + str(resp.get("errmsg") or resp)[:200])
+            return 1
+        relevant = ingest_response(resp, st["get_updates_buf"], st["longpolling_timeout_ms"])
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        lock_fh.close()
+
+    # Keep WeChat online after one-shot fetch (e.g. manual diagnostics) if poller.py is installed.
+    if os.path.isfile(poller_script_path()):
+        ensure_poller(handover=False, startup_wait=1.0)
+
+    claims = load_claims()
     claim([record_key(r) for r in relevant])
     due = due_pending()
+    fresh_due, redelivered = classify_due(due, claims=claims)
     claim([record_key(r) for r in due])
-    if not relevant and not due:
-        print("NONE")
-        return 0
-    print("RELEVANT %d" % (len(relevant) + len(due)))
-    for line in format_batch(relevant):
-        print(line)
-    for line in format_batch(due, redelivered=True):
-        print(line)
-    return 0
+    return _emit_relevant(relevant + fresh_due, redelivered)
 
 
 if __name__ == "__main__":

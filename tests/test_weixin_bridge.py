@@ -6,10 +6,13 @@ Zero network and zero Muse runtime required. Run from anywhere:
 """
 import base64
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -657,6 +660,342 @@ class WxLoginTests(unittest.TestCase):
         with open(save_p, encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertEqual(saved["bot_token"], "BOT_TOK_REAL")
+
+
+class PollerAndSupervisorTests(unittest.TestCase):
+    def run_cmd(self, fn, *args, **kwargs):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fn(*args, **kwargs)
+        return rc, buf.getvalue().splitlines()
+
+    def test_poller_retries_transient_errors_and_ingests_continuously(self):
+        P = load_relay("wx_poller_retry", BASE_CFG, filename="poller.py")
+        F = P.F
+        calls = {"n": 0}
+
+        def flaky_get_updates(buf="", timeout_ms=35000, base_url=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("temporary reset")
+            if calls["n"] == 2:
+                return {"ret": -1, "errmsg": "server busy"}
+            return {
+                "ret": 0,
+                "msgs": [wx_msg("5001", [{"type": 1, "text_item": {"text": "在吗"}}], ctx_token="CTX_5001")],
+                "get_updates_buf": "BUF_5001",
+            }
+
+        F.wx.get_updates = flaky_get_updates
+        rc = P.run_poller(
+            wait_lock=1.0, max_secs=10, max_errors=5,
+            term_id="term-A", notify_start=True, max_polls=1,
+            backoff_schedule=(0.01, 0.01, 0.01),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(F.load_state()["get_updates_buf"], "BUF_5001")
+        pst = F.load_poller_state()
+        self.assertEqual(pst["polls"], 1)
+        self.assertEqual(pst["ingested"], 1)
+        self.assertEqual(pst["consecutive_errors"], 0)
+        self.assertGreater(pst["poll_ok_at"], 0)
+        self.assertGreater(pst["notified_at"], 0)
+        # Poller ingests into queue without claiming, leaving dispatch to watch.py.
+        self.assertEqual(len(F.due_pending()), 1)
+        self.assertEqual(F.load_claims(), {})
+
+    def test_poller_stale_token_pauses_immediately(self):
+        P = load_relay("wx_poller_stale", BASE_CFG, filename="poller.py")
+        F = P.F
+        F.wx.UPDATES.append({"ret": 0, "errcode": -14, "errmsg": "session timeout"})
+        rc = P.run_poller(
+            wait_lock=1.0, max_secs=10, max_errors=5,
+            backoff_schedule=(0.01,),
+        )
+        self.assertEqual(rc, 1)
+        self.assertGreater(F.session_pause_remaining(), 0)
+        pst = F.load_poller_state()
+        self.assertTrue(pst["stale_token"])
+        self.assertEqual(len([c for c in F.wx.CALLS if c[0] == "get_updates"]), 1)
+
+    def test_poller_releases_lock_after_max_errors(self):
+        P = load_relay("wx_poller_maxerr", BASE_CFG, filename="poller.py")
+        F = P.F
+
+        def always_fail(buf="", timeout_ms=35000, base_url=None):
+            raise RuntimeError("proxy gone")
+
+        F.wx.get_updates = always_fail
+        rc = P.run_poller(
+            wait_lock=1.0, max_secs=10, max_errors=3,
+            backoff_schedule=(0.01, 0.01, 0.01),
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(F.is_lock_held(F.POLLER_LOCK))
+        pst = F.load_poller_state()
+        self.assertEqual(pst["consecutive_errors"], 3)
+        self.assertIn("proxy gone", pst["last_error"])
+
+    def test_watch_inline_retries_transient_error_in_place(self):
+        W = load_relay("wx_watch_inline_retry", BASE_CFG, filename="watch.py")
+        F = W.F
+        W.INLINE_RETRY_BACKOFF = (0.01, 0.01, 0.01)
+        calls = {"n": 0}
+
+        def flaky(buf="", timeout_ms=35000, base_url=None):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return {"ret": -1, "errmsg": "transient glitch"}
+            return {
+                "ret": 0,
+                "msgs": [wx_msg("6001", [{"type": 1, "text_item": {"text": "恢复了"}}], ctx_token="CTX_6001")],
+                "get_updates_buf": "BUF_6001",
+            }
+
+        F.wx.get_updates = flaky
+        rc, out = self.run_cmd(W.main, ["--slice", "5", "--inline"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out[0], "RELEVANT 1")
+        self.assertEqual(json.loads(out[1])["message_id"], "6001")
+        self.assertEqual(calls["n"], 3)
+
+        # Exceeding max_errors returns ERROR with exit 1
+        F.wx.get_updates = lambda buf="", timeout_ms=35000, base_url=None: {
+            "ret": -1, "errmsg": "persistent down"
+        }
+        rc2, out2 = self.run_cmd(W.main, ["--slice", "5", "--inline", "--max-errors", "2"])
+        self.assertEqual(rc2, 1)
+        self.assertTrue(out2[0].startswith("ERROR persistent down"))
+
+    def test_watch_check_real_flock_zero_blind_spot(self):
+        W = load_relay("wx_watch_check", BASE_CFG, filename="watch.py")
+        F = W.F
+        now = 2_000_000_000
+
+        # No watcher-state at all -> TAKEOVER
+        rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out[0].startswith("TAKEOVER "))
+
+        # Fresh beat_at (< 1s old) with status="watching" but NO watch.lock held
+        # (simulates killed watcher): 0-second blind spot -> immediate TAKEOVER!
+        F.beat(new_term=True, now=now, status="watching", pid=99999)
+        rc, out = self.run_cmd(W.check_watcher, 2100, now + 1, False)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out[0].startswith("TAKEOVER "))
+
+        # Real flock held on watch.lock: young term -> SKIP, >= 35m -> HANDOVER
+        lock_fh = open(W.LOCK, "a+")
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            F.beat(new_term=True, now=now - 600, status="watching", pid=os.getpid())
+            rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+            self.assertEqual(rc, 0)
+            self.assertTrue(out[0].startswith("SKIP watch_locked=1"))
+
+            F.beat(new_term=True, now=now - 2200, status="watching", pid=os.getpid())
+            rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+            self.assertEqual(rc, 0)
+            self.assertTrue(out[0].startswith("HANDOVER watch_locked=1"))
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            lock_fh.close()
+
+        # Transition grace windows when unlocked: between_slices (45s) & dispatching (180s)
+        F.beat(new_term=True, now=now - 10, status="between_slices", pid=os.getpid())
+        rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+        self.assertTrue(out[0].startswith("SKIP watch_locked=0 status=between_slices"))
+
+        F.beat(new_term=True, now=now - 60, status="between_slices", pid=os.getpid())
+        rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+        self.assertTrue(out[0].startswith("TAKEOVER watch_locked=0 status=between_slices"))
+
+        F.beat(new_term=True, now=now - 100, status="dispatching", pid=os.getpid())
+        rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+        self.assertTrue(out[0].startswith("SKIP watch_locked=0 status=dispatching"))
+
+        F.beat(new_term=True, now=now - 200, status="dispatching", pid=os.getpid())
+        rc, out = self.run_cmd(W.check_watcher, 2100, now, False)
+        self.assertTrue(out[0].startswith("TAKEOVER watch_locked=0 status=dispatching"))
+
+        # Stale token pause takes precedence over everything
+        F.pause_session("stale_token (-14)", now=now)
+        rc, out = self.run_cmd(W.check_watcher, 2100, now + 1, False)
+        self.assertEqual(rc, 1)
+        self.assertTrue(out[0].startswith("STALE_TOKEN "))
+
+    def test_detached_poller_watch_and_fetch_end_to_end(self):
+        """Real multi-process test: detached poller.py + watch.py + fetch.py."""
+        base = tempfile.mkdtemp(prefix="wxpoller-e2e-")
+        stub = os.path.join(base, "stub")
+        os.makedirs(stub)
+        shutil.copy2(os.path.join(CONN_BIN, "wx_crypto.py"), os.path.join(stub, "wx_crypto.py"))
+        for fname in ("fetch.py", "poller.py", "watch.py", "inbox.py"):
+            shutil.copy2(os.path.join(RELAY_DIR, fname), os.path.join(base, fname))
+        with open(os.path.join(base, "local.json"), "w", encoding="utf-8") as fh:
+            json.dump(BASE_CFG, fh)
+
+        updates_file = os.path.join(base, "mock_updates.jsonl")
+        calls_file = os.path.join(base, "mock_calls.jsonl")
+        # File-backed stub wx.py shared across detached poller.py, watch.py, and fetch.py.
+        with open(os.path.join(stub, "wx.py"), "w", encoding="utf-8") as fh:
+            fh.write(
+                "import fcntl, json, os, time\n"
+                "DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com'\n"
+                "DEFAULT_CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c'\n"
+                "STALE_TOKEN_ERRCODE = -14\n"
+                "MSG_TYPE_USER = 1\nMSG_TYPE_BOT = 2\n"
+                "ITEM_TEXT = 1\nITEM_IMAGE = 2\nITEM_VOICE = 3\nITEM_FILE = 4\nITEM_VIDEO = 5\n"
+                "TYPING_START = 1\nTYPING_CANCEL = 2\n"
+                "BASE = os.environ['WX_RELAY_DIR']\n"
+                "UPDATES_F = os.path.join(BASE, 'mock_updates.jsonl')\n"
+                "UPDATES_L = os.path.join(BASE, 'mock_updates.lock')\n"
+                "CALLS_F = os.path.join(BASE, 'mock_calls.jsonl')\n"
+                "def _rec(kind, extra=None):\n"
+                "    with open(CALLS_F, 'a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps({'pid': os.getpid(), 'kind': kind, 'extra': extra}) + '\\n')\n"
+                "def is_api_ok(r):\n"
+                "    return isinstance(r, dict) and r.get('ret', 0) in (0, None) and r.get('errcode', 0) in (0, None)\n"
+                "def is_stale_token(r):\n"
+                "    return isinstance(r, dict) and (r.get('errcode') == -14 or r.get('ret') == -14)\n"
+                "def filter_markdown(t): return t or ''\n"
+                "def notify_start(base_url=None):\n"
+                "    _rec('notify_start', base_url)\n"
+                "    return {'ok': True, 'stale_token': False, 'raw': {'ret': 0}}\n"
+                "def get_updates(buf='', timeout_ms=35000, base_url=None):\n"
+                "    _rec('get_updates', buf)\n"
+                "    time.sleep(0.05)\n"
+                "    with open(UPDATES_L, 'a+') as lf:\n"
+                "        fcntl.flock(lf, fcntl.LOCK_EX)\n"
+                "        try:\n"
+                "            if os.path.exists(UPDATES_F):\n"
+                "                with open(UPDATES_F, 'r', encoding='utf-8') as f:\n"
+                "                    lines = [l for l in f.read().splitlines() if l.strip()]\n"
+                "                if lines:\n"
+                "                    first = json.loads(lines[0])\n"
+                "                    with open(UPDATES_F, 'w', encoding='utf-8') as f:\n"
+                "                        f.write('\\n'.join(lines[1:]) + ('\\n' if len(lines) > 1 else ''))\n"
+                "                    return first\n"
+                "        finally:\n"
+                "            fcntl.flock(lf, fcntl.LOCK_UN)\n"
+                "    return {'ret': 0, 'msgs': [], 'get_updates_buf': buf}\n"
+                "def get_config(uid, context_token=None, base_url=None):\n"
+                "    return {'ok': True, 'typing_ticket': 'TKT_E2E'}\n"
+                "def send_typing(uid, ticket, status=1, base_url=None):\n"
+                "    return {'ok': True}\n"
+                "def download_cdn_media(**kw):\n"
+                "    return {'ok': False, 'description': 'unused'}\n"
+            )
+
+        env = os.environ.copy()
+        env["WX_RELAY_DIR"] = base
+        env["WX_CONNECTOR_BIN"] = stub
+        for var in ("WX_POLLER_MODE", "WX_POLLER_SCRIPT", "WX_OWNER_IDS"):
+            env.pop(var, None)
+
+        def push_update(payload):
+            lock_p = os.path.join(base, "mock_updates.lock")
+            with open(lock_p, "a+") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                try:
+                    with open(updates_file, "a", encoding="utf-8") as uf:
+                        uf.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                finally:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+
+        try:
+            # 1. Queue message 7001 and run watch.py --slice 5 --new-term:
+            #    watch.py spawns detached poller.py, wakes via queue.jsonl, and prints RELEVANT 1 (fresh, NOT redelivered).
+            push_update({
+                "ret": 0,
+                "msgs": [wx_msg("7001", [{"type": 1, "text_item": {"text": "第一条消息"}}], ctx_token="CTX_7001")],
+                "get_updates_buf": "BUF_7001",
+            })
+            r1 = subprocess.run(
+                [sys.executable, os.path.join(base, "watch.py"), "--slice", "5", "--new-term"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            lines1 = r1.stdout.splitlines()
+            self.assertEqual(lines1[0], "RELEVANT 1")
+            rec1 = json.loads(lines1[1])
+            self.assertEqual(rec1["message_id"], "7001")
+            self.assertNotIn("redelivered", rec1)
+
+            # 2. Verify detached poller.py is STILL running even after watch.py exited!
+            st_r = subprocess.run(
+                [sys.executable, os.path.join(base, "poller.py"), "status"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(st_r.returncode, 0, st_r.stdout + st_r.stderr)
+            st1 = json.loads(st_r.stdout)
+            self.assertTrue(st1["poller_locked"])
+            self.assertTrue(st1["poller_healthy"])
+            poller_pid_1 = st1["poller"]["pid"]
+            self.assertGreater(poller_pid_1, 1)
+
+            # 3. While NO watch.py is running (agent busy replying), send message 7002:
+            #    poller.py must keep WeChat online and persist 7002 into queue.jsonl + state.json!
+            push_update({
+                "ret": 0,
+                "msgs": [wx_msg("7002", [{"type": 1, "text_item": {"text": "回复期间发来的第二条"}}], ctx_token="CTX_7002")],
+                "get_updates_buf": "BUF_7002",
+            })
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                state_p = os.path.join(base, "state.json")
+                if os.path.exists(state_p):
+                    with open(state_p, encoding="utf-8") as sf:
+                        if json.load(sf).get("get_updates_buf") == "BUF_7002":
+                            break
+                time.sleep(0.05)
+            with open(os.path.join(base, "state.json"), encoding="utf-8") as sf:
+                self.assertEqual(json.load(sf).get("get_updates_buf"), "BUF_7002")
+
+            # 4. Run fetch.py while poller.py is healthy:
+            #    fetch.py must read 7002 from local queue and NEVER race get_updates!
+            r_fetch = subprocess.run(
+                [sys.executable, os.path.join(base, "fetch.py")],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(r_fetch.returncode, 0, r_fetch.stdout + r_fetch.stderr)
+            flines = r_fetch.stdout.splitlines()
+            self.assertEqual(flines[0], "RELEVANT 1")
+            rec2 = json.loads(flines[1])
+            self.assertEqual(rec2["message_id"], "7002")
+            self.assertNotIn("redelivered", rec2)
+            with open(calls_file, encoding="utf-8") as cf:
+                gu_pids = {
+                    json.loads(line)["pid"]
+                    for line in cf
+                    if line.strip() and json.loads(line)["kind"] == "get_updates"
+                }
+            # Only the single background poller PID ever called get_updates!
+            self.assertEqual(gu_pids, {poller_pid_1})
+
+            # 5. Smooth handover (--new-term): replaces old poller with fresh PID & new term_id.
+            r_ho = subprocess.run(
+                [sys.executable, os.path.join(base, "watch.py"), "--slice", "1", "--new-term"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_ho.returncode, 0, r_ho.stdout + r_ho.stderr)
+            self.assertEqual(r_ho.stdout.splitlines(), ["NONE"])
+            st_r2 = subprocess.run(
+                [sys.executable, os.path.join(base, "poller.py"), "status"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(st_r2.returncode, 0, st_r2.stdout + st_r2.stderr)
+            st2 = json.loads(st_r2.stdout)
+            self.assertTrue(st2["poller_healthy"])
+            self.assertNotEqual(st2["poller"]["pid"], poller_pid_1)
+            self.assertEqual(st2["poller"]["term_id"], st2["watcher"]["term_id"])
+        finally:
+            subprocess.run(
+                [sys.executable, os.path.join(base, "poller.py"), "stop"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":
