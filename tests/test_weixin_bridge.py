@@ -556,6 +556,144 @@ class RelayEndToEndTests(unittest.TestCase):
         rc_s, out_s = self.run_cmd(I.cmd_stats, 20)
         self.assertEqual(rc_s, 0)
         self.assertEqual(out_s[0], "STATS 2")
+        self.assertTrue(any(line.startswith("FINAL ") for line in out_s))
+        self.assertTrue(os.path.isfile(I.TURNS_LOG))
+
+    def test_per_turn_latency_stage_breakdown_and_slow_stats(self):
+        I = load_relay("wx_latency_turns", BASE_CFG, filename="inbox.py")
+        F = I.F
+        now = time.time()
+        # Simulate a slow turn: sent 215s ago, pulled 213s ago (pull=2s),
+        # dispatched 175s ago (queue=38s), interim at +10s, final now (agent=175s, total=215s).
+        key_slow = "%s:9001" % OWNER
+        key_fast = "%s:9002" % OWNER
+        rec_slow = {
+            "key": key_slow,
+            "from_user_id": OWNER,
+            "message_id": "9001",
+            "date": int(now - 215),
+            "pulled_at": int(now - 213),
+            "text": "帮我出个整机报价",
+            "context_token": "CTX_9001",
+            "wake": True,
+        }
+        rec_fast = {
+            "key": key_fast,
+            "from_user_id": OWNER,
+            "message_id": "9002",
+            "date": int(now - 35),
+            "pulled_at": int(now - 34),
+            "text": "查一下 4060 库存",
+            "context_token": "CTX_9002",
+            "wake": True,
+        }
+        os.makedirs(F.BASE, exist_ok=True)
+        with open(F.QUEUE, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec_slow) + "\n")
+            fh.write(json.dumps(rec_fast) + "\n")
+
+        F.record_dispatch([key_slow], now=now - 175, term_id="term-1")
+        F.record_dispatch([key_slow], now=now - 90, term_id="term-1")  # redelivery count=2
+        F.record_dispatch([key_fast], now=now - 30, term_id="term-1")
+
+        # Interim receipt (fast) + mid-turn image without --close + final slow text reply
+        I.log_latency(key_slow, dict(rec_slow, date=int(now - 12), pulled_at=int(now - 10)),
+                      interim=True, via="text")
+        tmp_img = os.path.join(F.BASE, "quote.png")
+        with open(tmp_img, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n")
+        rc_m, _ = self.run_cmd(I.cmd_send_media, key_slow, tmp_img, "image", "", False, False)
+        self.assertEqual(rc_m, 0)
+        rc_r, _ = self.run_cmd(
+            I.cmd_reply, key_slow, "最终报价已发", False, True,
+            {"ssh": 5.6, "render": 2.1}, "quote-slow",
+        )
+        self.assertEqual(rc_r, 0)
+
+        rc_f, _ = self.run_cmd(I.cmd_reply, key_fast, "4060 还有 3 张", False)
+        self.assertEqual(rc_f, 0)
+
+        # Check latency.log fields on final slow entry
+        with open(I.LATENCY, "r", encoding="utf-8") as fh:
+            entries = [json.loads(line) for line in fh if line.strip()]
+        # 4 entries: slow interim, slow mid-turn media, slow final, fast final
+        self.assertEqual(len(entries), 4)
+        slow_final = entries[2]
+        self.assertEqual(slow_final["key"], key_slow)
+        self.assertFalse(slow_final["interim"])
+        self.assertEqual(slow_final["via"], "text")
+        self.assertEqual(slow_final["dispatch_count"], 2)
+        self.assertGreaterEqual(slow_final["queue_wait_secs"], 35)
+        self.assertGreaterEqual(slow_final["agent_secs"], 170)
+        self.assertTrue(slow_final["over_budget"])
+        self.assertEqual(slow_final["stages"], {"ssh": 5.6, "render": 2.1})
+
+        # Check human-readable turns.log
+        with open(I.TURNS_LOG, "r", encoding="utf-8") as fh:
+            turn_lines = fh.read().splitlines()
+        self.assertEqual(len(turn_lines), 4)
+        self.assertIn("[SLOW>180s]", turn_lines[2])
+        self.assertIn("stages=ssh:5.6s,render:2.1s", turn_lines[2])
+
+        # Check stats shows BOTH first and final, flags over_180s=1/2, and --slow-only filters to 1 row
+        rc_s, out_s = self.run_cmd(I.cmd_stats, 20, 180, False)
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(out_s[0], "STATS 2")
+        self.assertTrue(any("over_180s=1/2" in line for line in out_s))
+        self.assertTrue(any(line.startswith("STAGES(final p50)") for line in out_s))
+        self.assertTrue(any(line.startswith("SLOW (>180s) 1") for line in out_s))
+
+        rc_so, out_so = self.run_cmd(I.cmd_stats, 20, 180, True)
+        self.assertEqual(rc_so, 0)
+        json_rows = [json.loads(line) for line in out_so if line.startswith("{")]
+        self.assertEqual(len(json_rows), 1)
+        self.assertEqual(json_rows[0]["key"], key_slow)
+        self.assertGreater(json_rows[0]["final_total_secs"], 180)
+        self.assertLess(json_rows[0]["first_total_secs"], 30)
+
+    def test_same_term_followup_trims_repeated_context(self):
+        F = load_relay(
+            "wx_ctx_trim",
+            dict(BASE_CFG, context_messages=20, followup_context_messages=3,
+                 followup_context_max_chars=4096),
+        )
+        os.makedirs(F.BASE, exist_ok=True)
+        now = int(time.time())
+        # Populate 12 prior messages in queue.jsonl
+        with open(F.QUEUE, "w", encoding="utf-8") as fh:
+            for i in range(1, 13):
+                fh.write(json.dumps({
+                    "kind": "message",
+                    "key": "%s:h%d" % (OWNER, i),
+                    "from_user_id": OWNER,
+                    "chat_id": OWNER,
+                    "message_id": "h%d" % i,
+                    "date": now - 100 + i,
+                    "pulled_at": now - 100 + i,
+                    "text": "历史消息 %d" % i,
+                    "wake": True,
+                }, ensure_ascii=False) + "\n")
+        rec1 = {
+            "kind": "message", "from_user_id": OWNER, "chat_id": OWNER,
+            "message_id": "m1", "text": "第一问", "wake": True,
+        }
+        rec2 = {
+            "kind": "message", "from_user_id": OWNER, "chat_id": OWNER,
+            "message_id": "m2", "text": "紧接着第二问", "wake": True,
+        }
+        # First dispatch in term-A gets full history (12 items)
+        d1 = json.loads(F.format_batch([rec1], term_id="term-A")[0])
+        self.assertEqual(len(d1["context"]), 12)
+        # Follow-up in same term-A is trimmed to compact anchor (3 items)
+        d2 = json.loads(F.format_batch([rec2], term_id="term-A")[0])
+        self.assertEqual(len(d2["context"]), 3)
+        self.assertEqual(d2["context"][-1]["text"], "历史消息 12")
+        # New shift term-B restores full history (12 items)
+        d3 = json.loads(F.format_batch([rec2], term_id="term-B")[0])
+        self.assertEqual(len(d3["context"]), 12)
+        # Redelivery always gets full history even within same term
+        d4 = json.loads(F.format_batch([rec2], redelivered=True, term_id="term-B")[0])
+        self.assertEqual(len(d4["context"]), 12)
 
     def test_stale_token_guard_and_watch_handover(self):
         W = load_relay("wx_watch_test", BASE_CFG, filename="watch.py")

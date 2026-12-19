@@ -46,13 +46,15 @@ def _arg_int(argv: list, flag: str, default: int) -> int:
     return default
 
 
-def _emit_due(due: list, pid: int) -> int:
+def _emit_due(due: list, pid: int, term_id: str = "") -> int:
     claims = F.load_claims()
     fresh, redelivered = F.classify_due(due, claims=claims)
-    F.claim([F.record_key(r) for r in due])
+    keys = [F.record_key(r) for r in due]
+    F.claim(keys)
+    F.record_dispatch(keys, term_id=term_id or None)
     F.beat(status="dispatching", pid=pid)
     print("RELEVANT %d" % len(due))
-    for line in F.format_batch(fresh):
+    for line in F.format_batch(fresh, term_id=term_id or None):
         print(line)
     for line in F.format_batch(redelivered, redelivered=True):
         print(line)
@@ -156,7 +158,7 @@ def _run_queue_watch(deadline: float, term_id: str, pid: int) -> int:
 
         due = F.due_pending(now=now)
         if due:
-            return _emit_due(due, pid=pid)
+            return _emit_due(due, pid=pid, term_id=term_id)
 
         remaining = deadline - now
         if remaining <= 0:
@@ -183,7 +185,7 @@ def _run_queue_watch(deadline: float, term_id: str, pid: int) -> int:
                 if not ens.get("ok"):
                     return -1
 
-        time.sleep(min(0.5, max(0.05, remaining)))
+        time.sleep(min(0.2, max(0.05, remaining)))
 
 
 def _run_inline_watch(deadline: float, new_term: bool, pid: int,
@@ -269,7 +271,9 @@ def _run_inline_watch(deadline: float, new_term: bool, pid: int,
                 resp, st["get_updates_buf"], st["longpolling_timeout_ms"]
             )
             if relevant:
-                F.claim([F.record_key(r) for r in relevant])
+                rel_keys = [F.record_key(r) for r in relevant]
+                F.claim(rel_keys)
+                F.record_dispatch(rel_keys)
                 F.beat(status="dispatching", pid=pid)
                 print("RELEVANT %d" % len(relevant))
                 for line in F.format_batch(relevant):

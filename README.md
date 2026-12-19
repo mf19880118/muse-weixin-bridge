@@ -25,10 +25,10 @@
 | `connector/bin/wx_crypto.py` | AES-128-ECB + PKCS7 加解密与双格式 `aes_key` 解析；自动优先使用 `cryptography` / `pycryptodome` / `openssl` CLI，内置纯 Python 兜底，**零 pip 依赖**。 |
 | `relay/fetch.py` | 单次补漏拉取（与 `poller.lock` 协同绝不双拉、跑完自动保活后台 `poller.py`）、附件自动下载解密、引用消息还原、脚本记账（`claims.json` + `handled.txt`）、**32K 双向大上下文**（默认 40 条 / 单条 1000 字 / 总计 32K，同批增量去重）与 14 天媒体自动清理。 |
 | `relay/poller.py` | **独立常驻后台长轮询守护进程**（独占 `poller.lock`）：持续维持 35 秒 `getupdates` 长轮询，彻底解耦消息拉取与 Agent 回复/生图/切分片周期，消除「暂时无法连接 OpenClaw」断联；内置原地退避重试、`errcode=-14` 熔断、临界区保护优雅 `SIGTERM` 交接，并提供 `status` / `ensure` / `stop` 诊断子命令。 |
-| `relay/watch.py` | 值守切片与确定性监督检查：`--check` 用真实 `flock(watch.lock)` 探活（0 秒心跳盲区）并顺手保活 `poller.py`；切片模式下 0.5 秒内拾取 `poller.py` 写入的新消息，并在 `poller.py` 不可用时自动降级为带原地重试的内联轮询。 |
-| `relay/inbox.py` | 唯一结案入口：`reply`（自动带 `context_token` + 分段 + 记入双向历史）、`send-media`（发图/文件/视频并可选直接结案）、`close`、`skip`（主人消息拒绝 skip）、`list`、`stats`、`history`（默认 80 条 / 64K 按需深查）。 |
+| `relay/watch.py` | 值守切片与确定性监督检查：`--check` 用真实 `flock(watch.lock)` 探活（0 秒心跳盲区）并顺手保活 `poller.py`；切片模式下 0.2 秒内拾取 `poller.py` 写入的新消息、记录精准派单时间戳（`dispatch_times.json`）、同班连续追问自动裁剪重复长上下文提速，并在 `poller.py` 不可用时自动降级为带原地重试的内联轮询。 |
+| `relay/inbox.py` | 唯一结案入口：`reply`（自动带 `context_token` + 分段 + 记入双向历史）、`send-media`（发图/文件/视频并可选直接结案）、`close`、`skip`（主人消息拒绝 skip）、`list`、`stats`（同时统计首次/最终回复 P50/P90/max、三段耗时拆解与 `--slow-only` 慢轮定位，并写入可读流水 `turns.log`）、`history`（默认 80 条 / 64K 按需深查）。 |
 | `relay/typing_keeper.py` | 后台保持微信「对方正在输入…」（自动调 `getconfig` 缓存 `typing_ticket`，结案后发 `status=2` 取消输入状态）。 |
-| `relay/stuck_watchdog.py` | 5 分钟未结案时自动携带 `context_token` 发送一条 Muse 确认卡提醒。 |
+| `relay/stuck_watchdog.py` | 默认 150 秒（可配 `watchdog_threshold_secs`）未结案时自动携带 `context_token` 发送一条 Muse 确认卡提醒。 |
 | `relay/watch-task-weixin.md` | Muse 5 分钟定时任务值守指令模板（确定性 `watch.py --check` 入口、35 分钟无缝接班 / 50 分钟任期上限、身份与记忆只读加载、附件查看指引、24h 窗口说明）。 |
 | `tools/wx_login.py` | 独立扫码登录工具（Python 3 标准库零依赖，完整支持 `need_verifycode` 配对码与 `scaned_but_redirect` 区域重定向），在自己电脑上跑一次即可拿到 `bot_token` 和 `ilink_user_id`。 |
 | `tests/test_weixin_bridge.py` | 全离线本地测试（不联网、不依赖 Muse 运行时）。 |
@@ -88,9 +88,13 @@ python3 tools/wx_login.py
 | `owner_ids` | `[]`（强烈建议填） | 允许对话的 `ilink_user_id` 白名单，非白名单静默丢弃到 `dropped.log`。 |
 | `base_url` | `https://ilinkai.weixin.qq.com` | 扫码返回的区域 API 基址。 |
 | `cdn_base_url` | `https://novac2c.cdn.weixin.qq.com/c2c` | 媒体 CDN 基址（服务端下发 `full_url` 时优先用 `full_url`）。 |
-| `context_messages` | `40` | 每次派单最多附带的上下文条数。 |
+| `context_messages` | `40` | 新班首条派单最多附带的上下文条数。 |
 | `context_item_chars` | `1000` | 单条上下文截断字符数。 |
-| `context_max_chars` | `32768` | 单次派单上下文总字符预算（32K）。 |
+| `context_max_chars` | `32768` | 新班首条派单上下文总字符预算（32K）。 |
+| `followup_context_messages` | `6` | 同一值守班次内连续追问时精简附带的最近上下文条数（省去重复灌入 32K 历史，降首字耗时；设 `0` 可关闭）。 |
+| `followup_context_max_chars` | `4096` | 同班连续追问时的上下文字符上限（4K）。 |
+| `slow_turn_secs` | `180` | 每轮总耗时告警阈值（秒）；超过会在 `turns.log` 标 `[SLOW>180s]` 并在 `inbox.py stats` 单独列出。 |
+| `watchdog_threshold_secs` | `150` | `stuck_watchdog.py` 自动发送确认卡提醒的等待秒数。 |
 | `auto_download_media` | `true` | 是否自动下载并解密入站附件。 |
 | `media_max_bytes` | `52428800`（50 MB） | 自动下载单文件大小上限（微信 CDN 最大支持 100 MB）。 |
 | `media_retain_days` | `14` | 已下载附件自动保留天数，`0` 为关闭清理。 |
@@ -103,9 +107,12 @@ python3 tools/wx_login.py
 若在 Muse 主对话里需要核查微信值守状态或立即恢复在线，无需等待下一轮定时任务：
 
 ```bash
-python3 ~/workspace/weixin-relay/poller.py status   # 查看 poller/watcher 持锁、心跳、报错与待处理数
-python3 ~/workspace/weixin-relay/poller.py ensure   # 立即拉起/重启后台长轮询并保持在线
-tail -n 30 ~/workspace/weixin-relay/poller.log      # 查看近期长轮询事件与错误退避记录
+python3 ~/workspace/weixin-relay/poller.py status             # 查看 poller/watcher 持锁、心跳、报错与待处理数
+python3 ~/workspace/weixin-relay/poller.py ensure             # 立即拉起/重启后台长轮询并保持在线
+tail -n 30 ~/workspace/weixin-relay/poller.log                # 查看近期长轮询事件与错误退避记录
+python3 ~/workspace/weixin-relay/inbox.py stats --last 30     # 查看首次/最终回复耗时 P50/P90/max 与分段拆解
+python3 ~/workspace/weixin-relay/inbox.py stats --slow-only   # 只看超过 180 秒的慢回复明细
+tail -n 30 ~/workspace/weixin-relay/turns.log                 # 查看人类可读的每轮回复耗时流水
 ```
 
 ## 哪些验证过，哪些没有

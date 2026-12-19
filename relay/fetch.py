@@ -50,6 +50,10 @@ HANDLED = os.path.join(BASE, "handled.txt")
 HANDLED_LOCK = os.path.join(BASE, "handled.lock")
 CLAIMS = os.path.join(BASE, "claims.json")
 CLAIMS_LOCK = os.path.join(BASE, "claims.lock")
+DISPATCH_TIMES = os.path.join(BASE, "dispatch_times.json")
+DISPATCH_TIMES_LOCK = os.path.join(BASE, "dispatch_times.lock")
+CONTEXT_CURSOR = os.path.join(BASE, "context_cursor.json")
+CONTEXT_CURSOR_LOCK = os.path.join(BASE, "context_cursor.lock")
 WATCHER_STATE = os.path.join(BASE, "watcher-state.json")
 WATCH_LOCK = os.path.join(BASE, "watch.lock")
 POLLER_LOCK = os.path.join(BASE, "poller.lock")
@@ -113,6 +117,10 @@ PENDING_MAX_AGE = _cfg_int("pending_max_age_secs", 86400)
 CONTEXT_N = _cfg_int("context_messages", 40)
 CONTEXT_ITEM_CHARS = _cfg_int("context_item_chars", 1000)
 CONTEXT_MAX_CHARS = _cfg_int("context_max_chars", 32768)
+FOLLOWUP_CONTEXT_N = _cfg_int("followup_context_messages", 6)
+FOLLOWUP_CONTEXT_MAX_CHARS = _cfg_int("followup_context_max_chars", 4096)
+FOLLOWUP_CONTEXT_TTL = _cfg_int("followup_context_ttl_secs", 1800)
+WATCHDOG_THRESHOLD_SECS = _cfg_int("watchdog_threshold_secs", 150)
 
 AUTO_DOWNLOAD_MEDIA = bool(_CONFIG.get("auto_download_media", True))
 MEDIA_MAX_BYTES = _cfg_int("media_max_bytes", 50 * 1024 * 1024)
@@ -357,6 +365,65 @@ def claim(keys, ttl: int = None, now: float = None) -> None:
             _atomic_write_json(CLAIMS, claims)
     except Exception:
         pass
+
+
+def load_dispatch_times() -> dict:
+    return _read_json(DISPATCH_TIMES)
+
+
+def record_dispatch(keys, now: float = None, term_id: str = None) -> None:
+    """Record when message keys were dispatched to the Muse agent.
+
+    Preserves ``first_at`` so reply latency logs can cleanly separate
+    queue/handover wait (pulled_at -> first_at) from agent execution time
+    (first_at -> reply_at), while counting redeliveries via ``count``.
+    """
+    keys = [k for k in keys if k]
+    if not keys:
+        return
+    now = time.time() if now is None else now
+    if not term_id:
+        ws = load_watcher_state()
+        tid = ws.get("term_id")
+        if isinstance(tid, str) and tid:
+            term_id = tid
+    try:
+        with _file_lock(DISPATCH_TIMES_LOCK):
+            data = {}
+            for k, v in load_dispatch_times().items():
+                if not isinstance(v, dict):
+                    continue
+                last_at = v.get("last_at") or v.get("first_at")
+                if isinstance(last_at, (int, float)) and last_at > now - 86400:
+                    data[k] = v
+            ts = int(now)
+            for key in keys:
+                prev = data.get(key)
+                if isinstance(prev, dict) and isinstance(prev.get("first_at"), (int, float)):
+                    entry = {
+                        "first_at": int(prev["first_at"]),
+                        "last_at": ts,
+                        "count": int(prev.get("count") or 1) + 1,
+                    }
+                else:
+                    entry = {
+                        "first_at": ts,
+                        "last_at": ts,
+                        "count": 1,
+                    }
+                if term_id:
+                    entry["term_id"] = str(term_id)
+                data[key] = entry
+            _atomic_write_json(DISPATCH_TIMES, data)
+    except Exception:
+        pass
+
+
+def get_dispatch_info(key: str) -> dict:
+    if not key:
+        return {}
+    val = load_dispatch_times().get(key)
+    return val if isinstance(val, dict) else {}
 
 
 def load_watcher_state() -> dict:
@@ -1079,7 +1146,14 @@ def signal_watchdog(record: dict) -> None:
         return
     try:
         subprocess.Popen(
-            [sys.executable, os.path.join(BASE, "stuck_watchdog.py"), uid, key],
+            [
+                sys.executable,
+                os.path.join(BASE, "stuck_watchdog.py"),
+                uid,
+                key,
+                "--threshold",
+                str(max(30, int(WATCHDOG_THRESHOLD_SECS))),
+            ],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True,
         )
@@ -1239,9 +1313,45 @@ def chat_history(user_id: str, limit: int = 80, item_chars: int = 2000,
     return _trim_context_budget(candidates, max_chars)
 
 
+def _load_context_cursor() -> dict:
+    return _read_json(CONTEXT_CURSOR)
+
+
+def _is_same_term_followup(user_id: str, term_id: str, now: float) -> bool:
+    if not user_id or not term_id or FOLLOWUP_CONTEXT_N <= 0:
+        return False
+    cur = _load_context_cursor().get(user_id)
+    if not isinstance(cur, dict):
+        return False
+    if cur.get("term_id") != term_id:
+        return False
+    at = cur.get("at")
+    return isinstance(at, (int, float)) and (now - at) <= FOLLOWUP_CONTEXT_TTL
+
+
+def _mark_context_sent(user_ids, term_id: str, now: float) -> None:
+    uids = [str(u) for u in (user_ids or ()) if u]
+    if not uids or not term_id:
+        return
+    try:
+        with _file_lock(CONTEXT_CURSOR_LOCK):
+            data = {
+                k: v for k, v in _load_context_cursor().items()
+                if isinstance(v, dict) and isinstance(v.get("at"), (int, float))
+                and v["at"] > now - 86400
+            }
+            for u in uids:
+                data[u] = {"term_id": str(term_id), "at": int(now)}
+            _atomic_write_json(CONTEXT_CURSOR, data)
+    except Exception:
+        pass
+
+
 def digest(record: dict, redelivered: bool = False,
            context: bool = True, max_text: int = None,
-           since_message_id: str = None) -> str:
+           since_message_id: str = None,
+           context_limit: int = None,
+           context_max_chars: int = None) -> str:
     text = record.get("text") or ""
     line = {
         "key": record_key(record),
@@ -1262,22 +1372,58 @@ def digest(record: dict, redelivered: bool = False,
     if redelivered:
         line["redelivered"] = True
     if context:
-        earlier = recent_context(record, since_message_id=since_message_id)
+        earlier = recent_context(
+            record,
+            limit=context_limit,
+            max_chars=context_max_chars,
+            since_message_id=since_message_id,
+        )
         if earlier:
             line["context"] = earlier
     return json.dumps(line, ensure_ascii=False)
 
 
-def format_batch(records: list, redelivered: bool = False) -> list:
-    """Format wake records without repeating older chat context in one batch."""
+def format_batch(records: list, redelivered: bool = False,
+                 term_id: str = None) -> list:
+    """Format wake records without repeating older chat context in one batch.
+
+    When ``term_id`` is provided for non-redelivered follow-up messages within
+    the same watcher shift, trims the repeated context window to a compact
+    recent anchor (``followup_context_messages`` / ``followup_context_max_chars``)
+    so multi-turn chats do not re-inject 32 KB of duplicate history every turn.
+    """
+    now = time.time()
     lines = []
     last_mid_by_user = {}
+    sent_users = set()
     for rec in records:
         uid = rec.get("from_user_id")
         since = last_mid_by_user.get(uid)
-        lines.append(digest(rec, redelivered=redelivered, since_message_id=since))
-        if uid and rec.get("message_id"):
-            last_mid_by_user[uid] = str(rec["message_id"])
+        ctx_limit = None
+        ctx_max_chars = None
+        if (
+            not redelivered
+            and since is None
+            and term_id
+            and _is_same_term_followup(uid, term_id, now)
+        ):
+            ctx_limit = FOLLOWUP_CONTEXT_N
+            ctx_max_chars = FOLLOWUP_CONTEXT_MAX_CHARS
+        lines.append(
+            digest(
+                rec,
+                redelivered=redelivered,
+                since_message_id=since,
+                context_limit=ctx_limit,
+                context_max_chars=ctx_max_chars,
+            )
+        )
+        if uid:
+            sent_users.add(uid)
+            if rec.get("message_id"):
+                last_mid_by_user[uid] = str(rec["message_id"])
+    if term_id and sent_users:
+        _mark_context_sent(sent_users, term_id, now)
     return lines
 
 
@@ -1369,7 +1515,9 @@ def main() -> int:
         claims = load_claims()
         due = due_pending()
         fresh, redelivered = classify_due(due, claims=claims)
-        claim([record_key(r) for r in due])
+        keys = [record_key(r) for r in due]
+        claim(keys)
+        record_dispatch(keys)
         return _emit_relevant(fresh, redelivered)
     if reason == "stale_token":
         print("STALE_TOKEN errcode=-14; bot token expired, please re-scan QR login")
@@ -1392,7 +1540,9 @@ def main() -> int:
             claims = load_claims()
             due = due_pending()
             fresh, redelivered = classify_due(due, claims=claims)
-            claim([record_key(r) for r in due])
+            keys = [record_key(r) for r in due]
+            claim(keys)
+            record_dispatch(keys)
             return _emit_relevant(fresh, redelivered)
 
         ns = maybe_notify_start(force=False)
@@ -1422,10 +1572,13 @@ def main() -> int:
         ensure_poller(handover=False, startup_wait=1.0)
 
     claims = load_claims()
-    claim([record_key(r) for r in relevant])
+    rel_keys = [record_key(r) for r in relevant]
+    claim(rel_keys)
     due = due_pending()
     fresh_due, redelivered = classify_due(due, claims=claims)
-    claim([record_key(r) for r in due])
+    due_keys = [record_key(r) for r in due]
+    claim(due_keys)
+    record_dispatch(rel_keys + [k for k in due_keys if k not in rel_keys])
     return _emit_relevant(relevant + fresh_due, redelivered)
 
 
